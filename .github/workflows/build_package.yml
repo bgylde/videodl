@@ -1,0 +1,183 @@
+name: Build and release Python package
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade build twine
+
+      - name: Build sdist and wheel
+        run: |
+          set -o pipefail
+          python -m build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Validate package metadata
+        run: |
+          set -o pipefail
+          python -m twine check dist/* 2>&1 | tee "$RUNNER_TEMP/twine.log"
+
+      - name: Verify wheel includes the patched CCTV decryptor
+        run: |
+          set -o pipefail
+          python - <<'PY' 2>&1 | tee "$RUNNER_TEMP/verify.log"
+          import glob
+          import zipfile
+
+          wheel = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(wheel) as zf:
+              names = [
+                  name for name in zf.namelist()
+                  if name.endswith("modules/js/cctv/decrypt.js")
+              ]
+              assert len(names) == 1, names
+              source = zf.read(names[0]).decode("utf-8")
+              assert "injectMissingParamSets" in source
+              assert "did not produce a valid output file" in source
+          print("wheel contains patched CCTV decryptor:", names[0])
+          PY
+
+      - name: Smoke test installed wheel
+        run: |
+          set -o pipefail
+          {
+            python -m pip install --no-deps dist/*.whl
+            cd "$RUNNER_TEMP"
+            python - <<'PY'
+          from pathlib import Path
+
+          import videodl
+
+          decryptor = (
+              Path(videodl.__file__).resolve().parent
+              / "modules"
+              / "js"
+              / "cctv"
+              / "decrypt.js"
+          )
+          assert "injectMissingParamSets" in decryptor.read_text(encoding="utf-8")
+          print(videodl.__version__, decryptor)
+          PY
+          } 2>&1 | tee "$RUNNER_TEMP/smoke.log"
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: videodl-dist
+          path: dist/*
+          retention-days: 7
+
+      - name: Report failure logs
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          for name in ("build.log", "twine.log", "verify.log", "smoke.log"):
+              path = Path(os.environ["RUNNER_TEMP"]) / name
+              if not path.exists():
+                  continue
+              log = path.read_text(encoding="utf-8", errors="replace")
+              message = log[-3000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title={name}::{message}")
+              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as fp:
+                  fp.write(f"<details><summary>{name}</summary>\n\n```text\n{log}\n```\n</details>\n")
+          PY
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: videodl-dist
+          path: dist
+
+      - name: Verify release tag matches package version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -o pipefail
+          python - <<'PY' 2>&1 | tee "$RUNNER_TEMP/release-verify.log"
+          import glob
+          import os
+          import zipfile
+
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              metadata_names = [
+                  name for name in zf.namelist()
+                  if name.endswith(".dist-info/METADATA")
+              ]
+              assert len(metadata_names) == 1, metadata_names
+              metadata = zf.read(metadata_names[0]).decode("utf-8")
+
+          version = next(
+              line.split(": ", 1)[1]
+              for line in metadata.splitlines()
+              if line.startswith("Version: ")
+          )
+          expected_tag = f"v{version}"
+          actual_tag = os.environ["RELEASE_TAG"]
+          assert actual_tag == expected_tag, (
+              f"tag {actual_tag!r} does not match package version {version!r}"
+          )
+          print(f"Release tag {actual_tag} matches package version {version}")
+          PY
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -o pipefail
+          {
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release upload "$RELEASE_TAG" dist/* --clobber
+            else
+              gh release create "$RELEASE_TAG" dist/* \
+                --title "Videodl $RELEASE_TAG" \
+                --generate-notes \
+                --verify-tag
+            fi
+          } 2>&1 | tee "$RUNNER_TEMP/release-publish.log"
+
+      - name: Report release failure
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          for name in ("release-verify.log", "release-publish.log"):
+              path = Path(os.environ["RUNNER_TEMP"]) / name
+              if not path.exists():
+                  continue
+              log = path.read_text(encoding="utf-8", errors="replace")
+              message = log[-3000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title={name}::{message}")
+          PY

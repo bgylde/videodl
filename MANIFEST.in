@@ -1,2 +1,3 @@
+include requirements.txt
 recursive-include videodl/modules/js *.js *.json *.wasm
 recursive-include videodl/modules/cdm *.wvd
